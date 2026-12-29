@@ -15,6 +15,7 @@ import secrets
 import subprocess
 import tempfile
 import time
+import urllib.parse
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
@@ -130,11 +131,19 @@ class Probe:
     HOST = "wetype.weixin.qq.com"
     conn = None   # 持久 HTTPS 连接；复用可省去每次请求的 TCP/TLS 握手（类级默认，兼容 __new__ 构造）
 
-    def __init__(self, identity):
+    def __init__(self, identity, proxy_url=""):
         self.identity = identity
         self.key = shared_key(identity)
         self.offset = 0
         self.task = 1
+        self.conn = None
+        self.proxy_url = proxy_url or ""
+
+    def set_proxy(self, proxy_url=""):
+        proxy_url = proxy_url or ""
+        if getattr(self, "proxy_url", "") != proxy_url:
+            self.close()
+            self.proxy_url = proxy_url
 
     def timestamp(self):
         return int(time.time()*1000)+self.offset
@@ -153,7 +162,7 @@ class Probe:
             reused = self.conn is not None
             try:
                 if self.conn is None:
-                    self.conn = http.client.HTTPSConnection(self.HOST, timeout=getattr(self,"timeout",20))
+                    self.conn = self.open_connection()
                 self.conn.request("POST", path, body, headers)
                 response = self.conn.getresponse()
                 data = response.read(2*1024*1024+1)
@@ -169,6 +178,17 @@ class Probe:
             except BaseException:
                 self.close()
                 raise
+
+    def open_connection(self):
+        """默认直连；配置 proxy_url 时经本地 HTTP 代理 CONNECT 隧道建立持久连接。"""
+        proxy = getattr(self, "proxy_url", "")
+        if proxy:
+            u = urllib.parse.urlsplit(proxy)
+            pport = u.port or (443 if u.scheme == "https" else 80)
+            conn = http.client.HTTPSConnection(u.hostname, pport, timeout=getattr(self,"timeout",20))
+            conn.set_tunnel(self.HOST, 443)
+            return conn
+        return http.client.HTTPSConnection(self.HOST, timeout=getattr(self,"timeout",20))
 
     def close(self):
         if self.conn is not None:

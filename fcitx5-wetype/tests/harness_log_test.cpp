@@ -77,6 +77,34 @@ int main() {
 
         ::unlink(path.c_str());
         ::unlink((path + ".1").c_str());
+
+        // Runtime in-place trim: same inode preserved, only newest keepBytes kept.
+        if (wetype::trimHarnessLog(path, 4096, 1024)) {
+            throw std::runtime_error("trimmed missing file");
+        }
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'a') << std::string(4096, 'b');
+        }
+        struct stat beforeTrim {}, afterTrim {};
+        ::stat(path.c_str(), &beforeTrim);
+        if (wetype::trimHarnessLog(path, 8192, 1024)) {
+            throw std::runtime_error("trimmed at exact ceiling");
+        }
+        if (!wetype::trimHarnessLog(path, 4096, 1024)) {
+            throw std::runtime_error("did not trim past ceiling");
+        }
+        ::stat(path.c_str(), &afterTrim);
+        if (afterTrim.st_size != 1024 || afterTrim.st_ino != beforeTrim.st_ino) {
+            throw std::runtime_error("trim changed size or inode unexpectedly");
+        }
+        {
+            std::ifstream in(path, std::ios::binary);
+            std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (content != std::string(1024, 'b')) throw std::runtime_error("trim did not keep tail bytes");
+        }
+
+        ::unlink(path.c_str());
         ::rmdir(dir);
 
         std::cout << "PASS harness_log: override, XDG state fallback, single-generation rotation\n";

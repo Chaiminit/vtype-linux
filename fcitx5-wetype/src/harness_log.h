@@ -1,9 +1,12 @@
 #pragma once
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace wetype {
 
@@ -51,4 +54,35 @@ inline bool capHarnessLog(const std::string &path, off_t maxBytes = HARNESS_LOG_
     return ::rename(path.c_str(), (path + ".1").c_str()) == 0;
 }
 
+// In-place bound for a log whose writer holds an O_APPEND fd to the same inode:
+// keep only the newest `keepBytes` (never rename or unlink, so the engine's stderr
+// keeps appending to the very same file). Used periodically while the engine runs,
+// because startup-only rename rotation never bounds a single long-lived session.
+inline bool trimHarnessLog(const std::string &path, off_t maxBytes = HARNESS_LOG_MAX_BYTES,
+                           off_t keepBytes = 4 * 1024 * 1024) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0 || st.st_size <= maxBytes) return false;
+    if (keepBytes < 0 || keepBytes > maxBytes) keepBytes = maxBytes;
+    std::vector<char> tail;
+    int in = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (in < 0) return false;
+    if (st.st_size > keepBytes) ::lseek(in, st.st_size - keepBytes, SEEK_SET);
+    char buf[4096];
+    ssize_t n;
+    while ((n = ::read(in, buf, sizeof(buf))) > 0) tail.insert(tail.end(), buf, buf + n);
+    ::close(in);
+    int out = ::open(path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (out < 0) return false;
+    std::size_t off = 0;
+    bool ok = true;
+    while (off < tail.size()) {
+        ssize_t w = ::write(out, tail.data() + off, tail.size() - off);
+        if (w <= 0) { ok = false; break; }
+        off += static_cast<std::size_t>(w);
+    }
+    ::close(out);
+    return ok;
+}
+
 }  // namespace wetype
+

@@ -4,7 +4,7 @@
 44 全量同步信息查询。native_snapshot_download 开启时允许已知快照及本身份的 COS 凭证查询（60），
 宿主仅执行 HTTPS GET；JNI 上传任务异步失败，不发送文件。43 全量状态上报、91 上屏报告由宿主本地回复成功、
 不联网：被拒时引擎会反复重试，91 的待发上屏队列（最多100条）也一直留在词库里。其他未核对请求继续拒绝。"""
-import argparse,concurrent.futures,fcntl,json,os,selectors,socket,struct,subprocess,sys,threading,time,urllib.parse,urllib.request,tempfile
+import argparse,concurrent.futures,fcntl,hashlib,json,os,selectors,socket,sqlite3,struct,subprocess,sys,threading,time,urllib.parse,urllib.request,tempfile
 import urllib.error
 import xml.etree.ElementTree as ET
 from collections import deque
@@ -22,7 +22,7 @@ def cloud_timeout_ms(config):
         raise ValueError('cloud_timeout_ms 必须是 200 到 5000 的整数')
     return value
 
-def sync_service(p,sock,uin,group,log_path,readonly=False,downloads=False):
+def sync_service(p,sock,uin,group,log_path,readonly=False,downloads=False,proxy_url=''):
     """在独立线程中服务官方引擎的 4814 同步请求；只记录统计，不落词条内容。"""
     client=None;download_keys=set()
     def read_exact(n):
@@ -72,7 +72,9 @@ def sync_service(p,sock,uin,group,log_path,readonly=False,downloads=False):
                     time.sleep(.2)
             identity=json.loads((p.STATE/'identity.json').read_text())
             if client is None or client.identity.get('server_key')!=identity.get('server_key'):
-                client=p.Probe(identity);client.timeout=15
+                client=p.Probe(identity)
+                if proxy_url:client.proxy_url=proxy_url
+                client.timeout=15
                 started=int(time.time()*1000);stamp=p.one(p.fields(client.request('/timestamp',b'')),1)
                 client.offset=stamp-(started+int(time.time()*1000))//2
             return client.api(sub,body)
@@ -177,6 +179,70 @@ def cos_service(sock,work,log_path):
             sock.sendall(struct.pack('<IIi',COS_MAGIC,job,code))
         except OSError:return
 
+
+def query_timeout_seconds(config):
+    value=config.get('query_timeout_seconds',1.2)
+    if not isinstance(value,(int,float)) or isinstance(value,bool) or not 0.3<=value<=5:
+        return 1.2
+    return value
+
+class ResponseCache:
+    """缓存成功的云响应，在断网、退避或请求失败时回放；只在主事件循环线程内读写。
+
+    键只取按键序列（如小鹤双拼 nihc）的哈希，不带上下文、会话号或请求序号，
+    因此同一个编码在不同会话、不同前文下都能命中，且不在库里落明文拼音。
+    """
+    def __init__(self,path,p,ttl_seconds=30*86400,max_entries=20000,enabled=True):
+        self.p=p;self.enabled=bool(enabled);self.ttl=float(ttl_seconds);self.max_entries=int(max_entries)
+        self.db=None
+        if not self.enabled:return
+        try:
+            Path(path).parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            self.db=sqlite3.connect(str(path),timeout=0.2)
+            try:os.chmod(str(path),0o600)
+            except OSError:pass
+            self.db.execute('CREATE TABLE IF NOT EXISTS cloud_cache (qkey TEXT PRIMARY KEY, resp BLOB NOT NULL, updated REAL NOT NULL, used REAL NOT NULL)')
+            self.db.commit()
+            self.prune()
+        except Exception:
+            self.close();self.db=None;self.enabled=False
+    def close(self):
+        if self.db is not None:
+            try:self.db.close()
+            except Exception:pass
+            self.db=None
+    def key_of(self,raw):
+        p=self.p
+        body=p.fields(p.one(p.fields(raw),4,b''))
+        return hashlib.sha256(b'|'.join(body.get(3,[]))).hexdigest()
+    def get(self,qkey):
+        if not self.db:return None
+        try:
+            now=time.time()
+            row=self.db.execute('SELECT resp,updated FROM cloud_cache WHERE qkey=?',(qkey,)).fetchone()
+            if not row:return None
+            if now-row[1]>self.ttl:return None
+            self.db.execute('UPDATE cloud_cache SET used=? WHERE qkey=?',(now,qkey));self.db.commit()
+            return row[0]
+        except Exception:return None
+    def put(self,qkey,resp):
+        if not self.db or len(resp)>65536:return
+        try:
+            now=time.time()
+            self.db.execute('INSERT OR REPLACE INTO cloud_cache(qkey,resp,updated,used) VALUES(?,?,?,?)',(qkey,resp,now,now))
+            self.db.commit()
+            if now-int(getattr(self,'last_prune',0))>=3600:self.prune()
+        except Exception:pass
+    def prune(self):
+        if not self.db:return
+        self.last_prune=int(time.time())
+        try:
+            now=time.time()
+            self.db.execute('DELETE FROM cloud_cache WHERE updated<?',(now-self.ttl,))
+            self.db.execute('DELETE FROM cloud_cache WHERE qkey IN (SELECT qkey FROM cloud_cache ORDER BY used DESC LIMIT -1 OFFSET ?)',(self.max_entries,))
+            self.db.commit()
+        except Exception:pass
+
 def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser();parser.add_argument('--config',required=True);parser.add_argument('command',nargs=argparse.REMAINDER)
@@ -185,12 +251,16 @@ def main():
     config=json.loads(Path(args.config).read_text())
     if not config.get('enabled'):os.execvpe(command[0],command,os.environ)
     timeout=cloud_timeout_ms(config)
+    proxy_url=config.get('proxy_url','')
+    if not isinstance(proxy_url,str):proxy_url=''
+    query_timeout=query_timeout_seconds(config)
     sys.path.insert(0,config['protocol_dir']);import 官方同步探针 as p
     if config.get('state_dir'):p.STATE=Path(config['state_dir']).expanduser().resolve()
     from 云响应 import candidates
     parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
     env=os.environ.copy();env['WETYPE_CLOUD_FD']=str(child.fileno());env['WETYPE_CLOUD_NATIVE']='1'
     env['WETYPE_CLOUD_TIMEOUT_MS']=str(timeout)
+    cache=ResponseCache(config.get('cache_path',str(p.STATE.parent/'cloud-cache.db')),p,config.get('cache_ttl_seconds',30*86400),config.get('cache_max_entries',20000),config.get('cache_enabled',True))
     passed=[child.fileno()];sync_child=None;cos_child=None
     if config.get('native_sync'):
         identity=json.loads((p.STATE/'identity.json').read_text())
@@ -202,7 +272,7 @@ def main():
         passed.append(sync_child.fileno())
         log_dir=Path(config.get('sync_log_dir',p.STATE/'native-sync-live'));log_dir.mkdir(mode=0o700,exist_ok=True)
         downloads=bool(config.get('native_snapshot_download'))
-        threading.Thread(target=sync_service,args=(p,sync_parent,identity['uin'],group,log_dir/'requests.jsonl',bool(config.get('sync_readonly')),downloads),daemon=True).start()
+        threading.Thread(target=sync_service,args=(p,sync_parent,identity['uin'],group,log_dir/'requests.jsonl',bool(config.get('sync_readonly')),downloads,proxy_url),daemon=True).start()
         if downloads:
             assert env.get('WETYPE_WORK_DIR')
             cos_parent,cos_child=socket.socketpair(socket.AF_UNIX,socket.SOCK_STREAM)
@@ -219,8 +289,9 @@ def main():
     parent.setblocking(False)
     selector=selectors.DefaultSelector();selector.register(sys.stdin.buffer,selectors.EVENT_READ,'stdin')
     selector.register(proc.stdout,selectors.EVENT_READ,'stdout');selector.register(parent,selectors.EVENT_READ,'network')
-    replies=deque();pending=None;future=None;active=None;latest=None;input_buffer=b'';backoff_until=0
-    stats={'requests':0,'cancelled':0,'responses':0,'errors':0};counter=0
+    replies=deque();pending=None;future=None;future_started=0;active=None;active_key=None;latest=None;input_buffer=b'';backoff_until=0
+    stats={'requests':0,'cancelled':0,'responses':0,'errors':0,'cache_hits':0};consecutive_errors=0;counter=0;last_stats_write=0.0
+    stats_path=config.get('stats_path')
     pool=concurrent.futures.ThreadPoolExecutor(max_workers=1)
     def reply(task,code,body=b''):
         replies.append(struct.pack('<IIiI',MAGIC,task,code,len(body))+body)
@@ -248,8 +319,9 @@ def main():
             stamp=identity_path.stat().st_mtime_ns
             if probe_cache.get('stamp')!=stamp:
                 if 'client' in probe_cache:probe_cache['client'].close()
-                probe_cache['client']=p.Probe(json.loads(identity_path.read_text()))
-                probe_cache['client'].timeout=1.2
+                probe_cache['client']=p.Probe(json.loads(identity_path.read_text()),proxy_url=proxy_url)
+                probe_cache['client'].set_proxy(proxy_url)
+                probe_cache['client'].timeout=query_timeout
                 probe_cache['stamp']=stamp
             client=probe_cache['client']
             response=client.request('/api_v2',raw,2,service_command=4329)
@@ -287,30 +359,58 @@ def main():
                     try:raw=sanitize(packet[20:])
                     except Exception:reply(task,-2);continue
                     if pending:reply(pending[0],-2);stats['cancelled']+=1
-                    pending=(task,raw,time.monotonic()+.045);latest=task
+                    pending=(task,raw,cache.key_of(raw),time.monotonic()+.045);latest=task
+            now=time.monotonic()
+            if future and now-future_started>3.0:
+                # 兜底：云请求线程卡死超过 3 秒直接放弃这次，回收 worker，不让它堵死后续云查询。
+                cached_body=cache.get(active_key) if active_key else None
+                if cached_body is not None:stats['cache_hits']+=1;reply(active,0,cached_body)
+                else:reply(active,-2)
+                consecutive_errors+=1;stats['errors']+=1
+                backoff_until=now+min(10,2**min(consecutive_errors,3))
+                future=None;active=None;active_key=None
+                pool.shutdown(wait=False,cancel_futures=True)
+                pool=concurrent.futures.ThreadPoolExecutor(max_workers=1)
             if future and future.done():
+                cached_fallback=None
                 try:
-                    body=future.result();code=0;stats['responses']+=1
+                    body=future.result();code=0;stats['responses']+=1;consecutive_errors=0
+                    if active_key:cache.put(active_key,body)
+                except BlockingIOError:
+                    # identity.lock 被同步任务短暂占用属于内部并发，不计入网络退避。
+                    body=b'';code=-2
+                    if active_key:cached_fallback=cache.get(active_key)
                 except Exception:
-                    body=b'';code=-2;stats['errors']+=1;backoff_until=time.monotonic()+min(60,2**min(stats['errors'],6))
-                    # 网络失败先核对已登记Clash与端口；不换源、不自动重传。
-                    if stats['errors']==1:
-                        subprocess.run(['systemctl','is-active','clash-verge-service.service'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                        try:
-                            with socket.create_connection(('127.0.0.1',7897),timeout=.1):pass
-                        except OSError:pass
-                reply(active,code if active==latest else -2,body if active==latest else b'');future=None;active=None
-            if pending and not future and time.monotonic()>=pending[2]:
-                task,raw,_=pending;pending=None
-                if task!=latest or time.monotonic()<backoff_until:reply(task,-2)
+                    body=b'';code=-2;stats['errors']+=1;consecutive_errors+=1
+                    # 只对连续失败退避（成功即清零，上限 10 秒），失败期间优先回放缓存。
+                    backoff_until=now+min(10,2**min(consecutive_errors,3))
+                    if active_key:cached_fallback=cache.get(active_key)
+                if cached_fallback is not None:
+                    code=0;body=cached_fallback;stats['cache_hits']+=1
+                # 已发出的请求按原生 task id 回传，由引擎自身的 Current req is valid 判断是否仍适用；
+                # 尚未发出的 pending 才在上文取消，避免正常打字速度下在飞的云结果被全部误杀。
+                reply(active,code,body);future=None;active=None;active_key=None
+            if pending and not future and time.monotonic()>=pending[3]:
+                task,raw,qkey,_=pending;pending=None
+                if task!=latest:reply(task,-2)
+                elif time.monotonic()<backoff_until:
+                    cached_body=cache.get(qkey)
+                    if cached_body is not None:stats['cache_hits']+=1;reply(task,0,cached_body)
+                    else:reply(task,-2)
                 else:
-                    active=task;future=pool.submit(query_cloud,task,raw);stats['requests']+=1
+                    active=task;active_key=qkey;future=pool.submit(query_cloud,task,raw);future_started=now;stats['requests']+=1
             while replies:
                 try:parent.send(replies[0]);replies.popleft()
                 except BlockingIOError:break
             counter+=1
             if counter%500==0 and config.get('test_evidence'):
                 (Path(config['test_evidence'])/'stats.json').write_text(json.dumps(stats))
+            if stats_path and now-last_stats_write>5:
+                last_stats_write=now
+                try:
+                    sp=Path(stats_path);tmp=sp.with_suffix('.tmp')
+                    tmp.write_text(json.dumps(stats));os.chmod(str(tmp),0o600);os.replace(tmp,sp)
+                except OSError:pass
     finally:
         if proc.poll() is not None:
             remaining=proc.stdout.read()
@@ -320,6 +420,8 @@ def main():
         try:proc.wait(timeout=.5)
         except subprocess.TimeoutExpired:proc.kill();proc.wait()
         pool.shutdown(wait=True,cancel_futures=True)
+        cache.close()
+        if 'client' in probe_cache:probe_cache['client'].close()
         if config.get('test_evidence'):(Path(config['test_evidence'])/'stats.json').write_text(json.dumps(stats))
     return proc.returncode
 

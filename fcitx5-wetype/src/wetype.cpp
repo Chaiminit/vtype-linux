@@ -634,6 +634,13 @@ public:
         eng_.setOnExit([this] { scheduleRestart(); });
         cloudTimer_=instance_->eventLoop().addTimeEvent(CLOCK_MONOTONIC,now(CLOCK_MONOTONIC)+60000,0,
             [this](EventSourceTime *source,uint64_t){cloudTick();source->setNextInterval(60000);source->setEnabled(true);return true;});
+        // 运行中每分钟检查一次日志体积：引擎 stderr 以 O_APPEND 持有同一 inode，原地保留末尾片段即可截断。
+        logTimer_=instance_->eventLoop().addTimeEvent(CLOCK_MONOTONIC,now(CLOCK_MONOTONIC)+60000000ULL,0,
+            [this](EventSourceTime *source,uint64_t){
+                wetype::trimHarnessLog(wetype::harnessLogPath(getenv("WETYPE_HARNESS_LOG"),
+                    getenv("XDG_STATE_HOME"), getenv("HOME")));
+                source->setNextInterval(60000000ULL);source->setEnabled(true);return true;
+            });
         ensureEngine();
         // 设了语音按键就预先启动辅助进程，第一次按下时不必等 Python 启动。
         if (!config_.voiceInputKey->empty()) voice_.start();
@@ -648,6 +655,7 @@ public:
         userSelection_.save();
         syncTimer_.reset();
         cloudTimer_.reset();
+        logTimer_.reset();
         if (syncLock_ >= 0) close(syncLock_);
         cancelPending();
         restartSource_.reset();
@@ -1430,7 +1438,7 @@ private:
     bool spansEnabled_ = false;
     bool tokensEnabled_ = false;
     uint64_t candidateGeneration_=0,cloudAppliedRevision_=0;
-    std::unique_ptr<EventSourceTime> cloudTimer_;
+    std::unique_ptr<EventSourceTime> cloudTimer_, logTimer_;
     std::string selectionCommand(int index) const {
         const int native=index<static_cast<int>(engineIndices_.size())?engineIndices_[index]:index;
         return "S "+std::to_string(native)+(tokensEnabled_?" "+std::to_string(candidateGeneration_):"");
